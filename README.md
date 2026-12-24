@@ -185,7 +185,8 @@ The monitor's bus is found by reading EDIDs. To pin it, set
 - While split screen (side by side, or PIP turned on from the monitor's menu)
   is on, KVM moves don't switch inputs. Turning it off shows the computer that
   has the KVM.
-- After the PC wakes from sleep, the KVM position is checked again.
+- After the PC wakes from sleep, the KVM position is checked again. The monitor
+  isn't switched away for the first 2 s, so USB devices can come back.
 - A failed switch is retried every 5 seconds.
 
 ## Commands

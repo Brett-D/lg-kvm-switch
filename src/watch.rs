@@ -75,12 +75,16 @@ impl KvmWatch {
         &mut self,
         controller: &mut Controller,
         here: bool,
-        now: Instant,
+        mut now: Instant,
     ) -> (Option<Outcome>, Option<Duration>) {
         let mut due = self.due(here, now);
         let mut outcome = None;
         if due.is_some_and(|at| at <= now) {
+            let started = Instant::now();
             let result = controller.update(here);
+            // Talking to the monitor can take a while; the waits below start
+            // once it's done.
+            now += started.elapsed();
             if let (Outcome::Switched(_), Some(moved)) = (&result, self.moved) {
                 log!(
                     "Input command sent {} ms after the USB change",
@@ -105,7 +109,7 @@ impl KvmWatch {
 
     /// When to act on a reading of `here`, if at all.
     fn due(&mut self, here: bool, now: Instant) -> Option<Instant> {
-        match self.handled {
+        let due = match self.handled {
             None => Some(now),
             Some(handled) if handled == here => {
                 self.moved = None;
@@ -114,13 +118,12 @@ impl KvmWatch {
             Some(_) => {
                 let since = self.recent_event(now).unwrap_or(now);
                 let moved = *self.moved.get_or_insert(since);
-                Some(if here {
-                    moved + self.arrive
-                } else {
-                    let settled = moved + self.leave;
-                    self.stay_until.map_or(settled, |at| at.max(settled))
-                })
+                Some(moved + if here { self.arrive } else { self.leave })
             }
+        };
+        match self.stay_until {
+            Some(until) if !here => due.map(|at| at.max(until)),
+            _ => due,
         }
     }
 
@@ -144,6 +147,8 @@ mod tests {
         inputs: Vec<u16>,
         split: bool,
         fail: bool,
+        /// How long sending an input command takes.
+        delay: Duration,
     }
 
     /// Always reports DisplayPort, whatever it shows.
@@ -155,6 +160,7 @@ mod tests {
             if state.fail {
                 return Err("bus error".into());
             }
+            std::thread::sleep(state.delay);
             state.inputs.push(input);
             Ok(())
         }
@@ -205,6 +211,12 @@ mod tests {
         fn event(&mut self, ms: u64, here: bool) -> (Option<Outcome>, Option<Duration>) {
             self.watch.usb_event(self.start + Duration::from_millis(ms));
             self.read(ms, here)
+        }
+
+        /// Reads a little after `ms`, as retries are timed from the end of the
+        /// last update.
+        fn read_after(&mut self, ms: u64, here: bool) -> Option<Outcome> {
+            self.read(ms + 1000, here).0
         }
 
         fn inputs(&self) -> Vec<u16> {
@@ -261,16 +273,17 @@ mod tests {
         r.event(1000, false);
         assert_eq!(r.read(1750, false).0, Some(Outcome::PictureByPicture));
         assert_eq!(r.event(3000, false).0, None);
-        assert_eq!(r.read(4000, false).1, Some(Duration::from_millis(2750)));
+        let wait = r.read(4000, false).1.unwrap();
+        assert!(wait >= Duration::from_millis(2750) && wait < Duration::from_millis(3750));
         // Split screen is turned off from the monitor's menu.
         r.monitor.borrow_mut().split = false;
-        assert_eq!(r.read(6750, false).0, Some(Outcome::Switched(0xD1)));
+        assert_eq!(r.read_after(6750, false), Some(Outcome::Switched(0xD1)));
 
         r.monitor.borrow_mut().fail = true;
         r.event(20_000, true);
         assert!(matches!(r.read(20_150, true).0, Some(Outcome::Failed(_))));
         r.monitor.borrow_mut().fail = false;
-        assert_eq!(r.read(25_150, true).0, Some(Outcome::Switched(0xD0)));
+        assert_eq!(r.read_after(25_150, true), Some(Outcome::Switched(0xD0)));
     }
 
     #[test]
@@ -281,9 +294,11 @@ mod tests {
         r.event(1000, false);
         r.read(1750, false);
         r.event(2000, true);
+        r.monitor.borrow_mut().delay = Duration::from_millis(30);
         assert_eq!(r.read(2150, true).0, Some(Outcome::Switched(0xD0)));
-        assert_eq!(r.read(5149, true).0, None);
-        assert_eq!(r.read(5150, true).0, Some(Outcome::Switched(0xD0)));
+        // The repeat is due 3 s after the command was sent, not before it.
+        assert_eq!(r.read(5179, true).0, None);
+        assert_eq!(r.read_after(5180, true), Some(Outcome::Switched(0xD0)));
         assert_eq!(r.read(9000, true), (None, None));
         assert_eq!(r.inputs(), vec![0xD1, 0xD0, 0xD0]);
     }
@@ -307,7 +322,17 @@ mod tests {
         assert_eq!(r.read(2900, false).0, None);
         assert_eq!(r.event(2950, true).0, None);
         assert!(r.inputs().is_empty());
+        // A retry that came due while asleep waits too.
+        r.monitor.borrow_mut().fail = true;
+        r.event(4000, false);
+        assert!(matches!(r.read(4750, false).0, Some(Outcome::Failed(_))));
+        r.monitor.borrow_mut().fail = false;
+        r.watch.resumed(r.start + Duration::from_millis(20_000));
+        assert_eq!(r.read(20_000, false), (None, Some(RESUME)));
+        assert_eq!(r.read(22_000, false).0, Some(Outcome::Switched(0xD1)));
+
         // Changes missed while asleep are found once the wait is over.
+        let mut r = Rig::new(true);
         r.watch.resumed(r.start + Duration::from_millis(10_000));
         assert_eq!(r.read(10_000, true).1, Some(RESUME));
         assert_eq!(r.read(12_000, false).0, None);

@@ -139,7 +139,9 @@ impl Controller {
             self.deferred = false;
         }
         self.kvm_here = Some(here);
-        let resending = std::mem::take(&mut self.resend);
+        // A repeat only makes sense for the position it was meant for; after
+        // another move, the switch below is a new one.
+        let resending = self.resend && self.acted_on == Some(here);
         if self.acted_on == Some(here) && !resending {
             return Outcome::Unchanged;
         }
@@ -709,7 +711,25 @@ mod tests {
         assert_eq!(r.controller.update(true), Outcome::Unchanged);
         assert_eq!(r.inputs(), vec![0xD1, 0xD0, 0xD0]);
 
+        // Each of several quick moves gets its own repeat, and pausing or
+        // split screen only puts it off.
+        r.controller.update(false);
+        r.controller.update(true);
+        r.controller.update(false);
+        assert!(r.controller.resend_pending());
+        r.controller.auto = false;
+        assert_eq!(r.controller.update(false), Outcome::Paused);
+        r.controller.auto = true;
+        r.values
+            .borrow_mut()
+            .insert(lg::LG_PBP_VCP, lg::PBP_SIDE_BY_SIDE);
+        assert_eq!(r.controller.update(false), Outcome::PictureByPicture);
+        r.values.borrow_mut().insert(lg::LG_PBP_VCP, lg::PBP_OFF);
+        assert_eq!(r.controller.update(false), Outcome::Switched(0xD1));
+        assert!(!r.controller.resend_pending());
+
         // A manual choice made in the meantime is not overridden.
+        r.controller.update(true);
         r.controller.update(false);
         assert!(r.controller.resend_pending());
         r.controller.run_step(Step::Input(0xD0)).unwrap();
