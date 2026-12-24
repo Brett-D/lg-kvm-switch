@@ -267,6 +267,8 @@ impl Controller {
                 self.sync_split_input();
             }
             let s = &self.settings;
+            // Skipped if the app last selected it, since it adds a visible
+            // 3 s step. The app can't see a change made on the monitor's menu.
             if self.main_input != Some(s.pbp_right) {
                 steps.push(Step::Input(s.pbp_right));
             }

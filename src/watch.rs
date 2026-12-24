@@ -29,6 +29,8 @@ pub struct KvmWatch {
     moved: Option<Instant>,
     last_event: Option<Instant>,
     retry_at: Option<Instant>,
+    /// Don't repeat the last switch before this time.
+    repeat_at: Option<Instant>,
     /// Don't switch away before this time.
     stay_until: Option<Instant>,
 }
@@ -43,6 +45,7 @@ impl KvmWatch {
             moved: None,
             last_event: None,
             retry_at: None,
+            repeat_at: None,
             stay_until: None,
         }
     }
@@ -53,7 +56,8 @@ impl KvmWatch {
     }
 
     /// Makes the next settled reading update the controller even if the KVM
-    /// hasn't moved, e.g. because automatic switching was resumed.
+    /// hasn't moved, e.g. because automatic switching was resumed. A pending
+    /// repeat still waits until it's due.
     pub fn recheck(&mut self, at: Instant) {
         self.retry_at = Some(at);
     }
@@ -77,7 +81,7 @@ impl KvmWatch {
         here: bool,
         mut now: Instant,
     ) -> (Option<Outcome>, Option<Duration>) {
-        let mut due = self.due(here, now);
+        let mut due = self.due(controller, here, now);
         let mut outcome = None;
         if due.is_some_and(|at| at <= now) {
             let started = Instant::now();
@@ -95,29 +99,37 @@ impl KvmWatch {
             self.moved = None;
             self.retry_at = match result {
                 Outcome::Failed(_) | Outcome::PictureByPicture => Some(now + RETRY),
-                Outcome::Switched(_) if controller.resend_pending() => Some(now + SETTLE),
+                Outcome::Switched(_) if controller.resend_pending() => {
+                    self.repeat_at = Some(now + SETTLE);
+                    self.repeat_at
+                }
                 _ => None,
             };
             due = self.retry_at;
             outcome = Some(result);
         }
-        let recheck = self.recent_event(now).map(|_| now + RECHECK);
+        let recheck = self
+            .last_event
+            .filter(|&at| now.saturating_duration_since(at) < self.leave)
+            .map(|_| now + RECHECK);
         let wake = self.stay_until.filter(|&at| at > now);
         let next = [due, recheck, wake].into_iter().flatten().min();
         (outcome, next.map(|at| at.saturating_duration_since(now)))
     }
 
     /// When to act on a reading of `here`, if at all.
-    fn due(&mut self, here: bool, now: Instant) -> Option<Instant> {
+    fn due(&mut self, controller: &Controller, here: bool, now: Instant) -> Option<Instant> {
         let due = match self.handled {
             None => Some(now),
             Some(handled) if handled == here => {
                 self.moved = None;
-                self.retry_at
+                let repeat_at = self.repeat_at.filter(|_| controller.resend_pending());
+                self.retry_at.map(|at| repeat_at.map_or(at, |r| r.max(at)))
             }
             Some(_) => {
-                let since = self.recent_event(now).unwrap_or(now);
-                let moved = *self.moved.get_or_insert(since);
+                // Timed from this reading, not from the last USB event, which
+                // may have been about another device.
+                let moved = *self.moved.get_or_insert(now);
                 Some(moved + if here { self.arrive } else { self.leave })
             }
         };
@@ -125,11 +137,6 @@ impl KvmWatch {
             Some(until) if !here => due.map(|at| at.max(until)),
             _ => due,
         }
-    }
-
-    fn recent_event(&self, now: Instant) -> Option<Instant> {
-        self.last_event
-            .filter(|&at| now.saturating_duration_since(at) < self.leave)
     }
 }
 
@@ -247,6 +254,12 @@ mod tests {
             assert_eq!(r.event(ms + 500, true).0, None);
         }
         assert_eq!(r.read(9000, true), (None, None));
+        // An earlier event from another device doesn't shorten the wait.
+        r.event(10_000, true);
+        assert_eq!(r.read(10_700, false).0, None);
+        assert_eq!(r.read(10_800, false).0, None);
+        assert_eq!(r.event(11_000, true).0, None);
+        assert!(r.inputs().is_empty());
 
         let mut r = Rig::new(false);
         assert_eq!(r.event(1000, true).0, None);
@@ -262,8 +275,8 @@ mod tests {
         let mut r = Rig::new(true);
         assert_eq!(r.event(1000, true), (None, Some(RECHECK)));
         assert_eq!(r.read(1100, false), (None, Some(RECHECK)));
-        assert_eq!(r.read(1750, false).0, Some(Outcome::Switched(0xD1)));
-        assert_eq!(r.read(1760, false).1, None);
+        assert_eq!(r.read(1850, false).0, Some(Outcome::Switched(0xD1)));
+        assert_eq!(r.read(1860, false).1, None);
     }
 
     #[test]
@@ -297,6 +310,12 @@ mod tests {
         r.monitor.borrow_mut().delay = Duration::from_millis(30);
         assert_eq!(r.read(2150, true).0, Some(Outcome::Switched(0xD0)));
         // The repeat is due 3 s after the command was sent, not before it.
+        // Pausing and resuming in the meantime doesn't bring it forward.
+        for (ms, auto) in [(3000, false), (3500, true)] {
+            r.controller.auto = auto;
+            r.watch.recheck(r.start + Duration::from_millis(ms));
+            assert_eq!(r.read(ms, true).0, None);
+        }
         assert_eq!(r.read(5179, true).0, None);
         assert_eq!(r.read_after(5180, true), Some(Outcome::Switched(0xD0)));
         assert_eq!(r.read(9000, true), (None, None));
