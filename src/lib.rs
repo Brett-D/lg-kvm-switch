@@ -13,6 +13,7 @@ pub mod lg;
 pub mod log;
 pub mod monitor;
 pub mod usb;
+pub mod watch;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

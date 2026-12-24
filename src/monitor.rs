@@ -6,9 +6,9 @@ use crate::edid::EdidInfo;
 pub trait Monitor {
     /// Switches to an LG input code (see [`crate::lg::INPUTS`]).
     ///
-    /// LG monitors report the wrong input when asked (VCP 0x60 stays on
-    /// DisplayPort while USB-C is shown), so there is deliberately no way to
-    /// read the input back.
+    /// Success only means the command was sent. LG monitors can report the
+    /// wrong input when asked (VCP 0x60, and 0xF5 in full screen, stay on
+    /// DisplayPort while USB-C is shown), so it can't be confirmed.
     fn set_input(&mut self, input: u16) -> Result<(), String>;
 
     /// Writes a VCP feature from the standard host address (0x51).

@@ -211,7 +211,9 @@ impl I2cMonitor {
     ) -> Result<T, String> {
         let mut last_error = String::new();
         for attempt in 0..3 {
-            if attempt > 0 {
+            // The first retry is quick, for a reply the monitor garbled or
+            // wasn't ready to give.
+            if attempt > 1 {
                 // Bus numbers can change when the GPU driver reloads.
                 self.targets.clear();
                 sleep(Duration::from_millis(300));

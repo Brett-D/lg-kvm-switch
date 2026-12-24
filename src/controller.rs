@@ -8,7 +8,7 @@ use crate::monitor::Monitor;
 use crate::usb::UsbId;
 use std::collections::BTreeSet;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Time the monitor needs after an input or layout change before it takes
 /// the next one. Selecting an input 1 s after turning PBP on was ignored;
@@ -31,10 +31,8 @@ pub enum Outcome {
     Paused,
     /// Picture-by-Picture shows both computers, so inputs are left alone.
     PictureByPicture,
-    /// The monitor already shows the input for the KVM's position.
-    AlreadyShown(u16),
-    /// First reading after startup, with the monitor already on (or, if it
-    /// can't report its input, assumed to be on) the right input.
+    /// First reading after startup, with the monitor assumed to show the
+    /// right input because it doesn't report another one.
     Started,
     Switched(u16),
     Failed(String),
@@ -60,6 +58,13 @@ pub struct Controller {
     started: bool,
     /// Input last selected; in Picture-by-Picture, the one on the left.
     main_input: Option<u16>,
+    /// Whether split screen was on when last read or set.
+    split: Option<bool>,
+    /// When the last input or layout command was sent.
+    last_command: Option<Instant>,
+    /// Whether the last switch may have been ignored; see
+    /// [`Controller::resend_pending`].
+    resend: bool,
     /// Whether a switch is waiting for split screen to end (logged once).
     deferred: bool,
     settle: Duration,
@@ -76,6 +81,9 @@ impl Controller {
             acted_on: None,
             started: false,
             main_input: None,
+            split: None,
+            last_command: None,
+            resend: false,
             deferred: false,
             settle: SETTLE,
             auto: true,
@@ -101,18 +109,23 @@ impl Controller {
         }
     }
 
-    /// Records the KVM position and assumes the monitor shows its input, as
-    /// at startup, without logging or switching.
+    /// Records the KVM position as handled without logging or switching. What
+    /// the monitor shows stays unknown, so later steps select every input they
+    /// need.
     pub fn assume_position(&mut self, here: bool) {
         self.kvm_here = Some(here);
         self.acted_on = Some(here);
         self.started = true;
-        self.main_input = Some(self.target(here));
     }
 
-    /// Acts on the current KVM position. Call once USB changes have settled,
-    /// and again every few seconds while it returns
-    /// [`Outcome::PictureByPicture`] or [`Outcome::Failed`].
+    /// Acts on the current KVM position. Call once USB changes have settled
+    /// (see [`crate::watch::KvmWatch`]), again every few seconds while it
+    /// returns [`Outcome::PictureByPicture`] or [`Outcome::Failed`], and once
+    /// more after [`SETTLE`] if [`Controller::resend_pending`].
+    ///
+    /// A move always sends the input command: in full screen the monitor can
+    /// keep reporting an input it no longer shows, so there is no reliable way
+    /// to tell that the command isn't needed.
     pub fn update(&mut self, here: bool) -> Outcome {
         if self.kvm_here != Some(here) {
             log!(
@@ -126,27 +139,23 @@ impl Controller {
             self.deferred = false;
         }
         self.kvm_here = Some(here);
-        if self.acted_on == Some(here) {
+        // A repeat only makes sense for the position it was meant for; after
+        // another move, the switch below is a new one.
+        let resending = self.resend && self.acted_on == Some(here);
+        if self.acted_on == Some(here) && !resending {
             return Outcome::Unchanged;
         }
         if !self.auto {
             return Outcome::Paused;
         }
         let target = self.target(here);
-        let current = self.sync_main_input();
-        if !self.started && current.is_none_or(|input| input == target) {
+        // A report of another input is worth acting on; a report of the right
+        // one may be stale, but switching at every startup could blink.
+        if !self.started && self.reported_input().is_none_or(|input| input == target) {
             self.started = true;
             self.acted_on = Some(here);
             self.main_input = Some(target);
-            log!(
-                "Startup: the monitor {} {}",
-                if current.is_some() {
-                    "shows"
-                } else {
-                    "is assumed to show"
-                },
-                input_name(target)
-            );
+            log!("Startup: assuming the monitor shows {}", input_name(target));
             return Outcome::Started;
         }
         self.started = true;
@@ -158,14 +167,13 @@ impl Controller {
             return Outcome::PictureByPicture;
         }
         self.deferred = false;
-        if current == Some(target) {
-            self.acted_on = Some(here);
-            self.last_error = None;
-            log!("The monitor already shows {}", input_name(target));
-            return Outcome::AlreadyShown(target);
-        }
+        let unsettled = self
+            .last_command
+            .is_some_and(|at| at.elapsed() < self.settle);
         match self.monitor.set_input(target) {
             Ok(()) => {
+                self.resend = unsettled && !resending;
+                self.last_command = Some(Instant::now());
                 self.acted_on = Some(here);
                 self.main_input = Some(target);
                 self.last_error = None;
@@ -181,21 +189,22 @@ impl Controller {
         }
     }
 
+    /// Whether the last automatic switch was sent within [`SETTLE`] of an
+    /// earlier command, so the monitor may have ignored it. The next
+    /// [`Controller::update`] sends it once more, unless a manual change comes
+    /// first.
+    pub fn resend_pending(&self) -> bool {
+        self.resend
+    }
+
     /// Steps that show `input` full screen, turning split screen off first if
-    /// it is on. Empty if the monitor already shows it.
+    /// it is on. Always selects the input, even if it should already be shown.
     pub fn show_steps(&mut self, input: u16) -> Vec<Step> {
-        let current = self.sync_main_input();
-        if self.pbp() != Some(true) {
-            return if current == Some(input) {
-                Vec::new()
-            } else {
-                vec![Step::Input(input)]
-            };
+        let mut steps = Vec::new();
+        if self.pbp() == Some(true) {
+            steps.push(Step::Layout(lg::PBP_OFF));
         }
-        let mut steps = vec![Step::Layout(lg::PBP_OFF)];
-        if self.main_input != Some(input) {
-            steps.push(Step::Input(input));
-        }
+        steps.push(Step::Input(input));
         steps
     }
 
@@ -216,35 +225,50 @@ impl Controller {
         self.main_input
     }
 
-    /// Reads which input the monitor shows, when it can say, and remembers
-    /// it.
-    pub fn sync_main_input(&mut self) -> Option<u16> {
-        let current = self
-            .monitor
+    /// The input the monitor reports. In full screen this can be stale (see
+    /// [`lg::LG_ACTIVE_INPUT_VCP`]), so it must not decide whether an input
+    /// command is needed.
+    fn reported_input(&mut self) -> Option<u16> {
+        self.monitor
             .get_vcp(lg::LG_ACTIVE_INPUT_VCP)
             .ok()
-            .and_then(lg::active_input);
-        if current.is_some() {
-            self.main_input = current;
+            .and_then(lg::active_input)
+    }
+
+    /// In split screen, updates the main picture from what the monitor
+    /// reports, since its menu can change it. Does nothing in full screen.
+    fn sync_split_input(&mut self) {
+        if self.split == Some(true) {
+            if let Some(input) = self.reported_input() {
+                self.main_input = Some(input);
+            }
         }
-        current
+    }
+
+    fn read_layout(&mut self) -> Option<u16> {
+        let layout = self.monitor.get_vcp(lg::LG_PBP_VCP).ok();
+        if let Some(layout) = layout {
+            self.split = Some(layout != lg::PBP_OFF);
+        }
+        layout
     }
 
     /// Whether split screen is on, if the monitor answers.
     pub fn pbp(&mut self) -> Option<bool> {
-        self.monitor
-            .get_vcp(lg::LG_PBP_VCP)
-            .ok()
-            .map(|layout| layout != lg::PBP_OFF)
+        self.read_layout().map(|layout| layout != lg::PBP_OFF)
     }
 
     /// Steps that turn side-by-side split screen on with the configured
     /// sides, or off, showing the KVM's position full screen.
     pub fn pbp_steps(&mut self, on: bool) -> Vec<Step> {
-        self.sync_main_input();
         let mut steps = Vec::new();
         if on {
+            if self.pbp() == Some(true) {
+                self.sync_split_input();
+            }
             let s = &self.settings;
+            // Skipped if the app last selected it, since it adds a visible
+            // 3 s step. The app can't see a change made on the monitor's menu.
             if self.main_input != Some(s.pbp_right) {
                 steps.push(Step::Input(s.pbp_right));
             }
@@ -253,10 +277,7 @@ impl Controller {
         } else {
             steps.push(Step::Layout(lg::PBP_OFF));
             if let Some(here) = self.kvm_here {
-                let target = self.target(here);
-                if self.main_input != Some(target) {
-                    steps.push(Step::Input(target));
-                }
+                steps.push(Step::Input(self.target(here)));
             }
         }
         steps
@@ -269,7 +290,7 @@ impl Controller {
     /// input, or one it can't report, such as HDMI) both are selected so the
     /// split shows the two KVM inputs again.
     pub fn swap_pbp(&mut self) -> (Vec<Step>, u16) {
-        let current = self.sync_main_input();
+        let current = self.reported_input();
         let s = &mut self.settings;
         let pair = [s.pbp_left, s.pbp_right];
         let known = current.filter(|i| pair.contains(i));
@@ -297,22 +318,27 @@ impl Controller {
             Step::Input(input) => {
                 self.monitor.set_input(input)?;
                 self.main_input = Some(input);
-                // Completes turning split screen off (see below).
+                self.resend = false;
+                self.last_command = Some(Instant::now());
+                // Completes turning split screen off (see below). In full
+                // screen, a manual choice stands until the KVM moves.
                 if let Some((here, target)) = target {
-                    if self.acted_on.is_none() && input == target {
+                    if self.acted_on.is_none() && (input == target || self.split == Some(false)) {
                         self.acted_on = Some(here);
                     }
                 }
             }
             Step::Layout(layout) => {
                 self.monitor.set_vcp(lg::LG_PBP_VCP, layout)?;
-                if layout == lg::PBP_OFF {
-                    // Full screen again. The KVM position is handled once its
-                    // input shows; until then, `update` retries it.
-                    if let Some((here, target)) = target {
-                        self.started = true;
-                        self.acted_on = (self.main_input == Some(target)).then_some(here);
-                    }
+                self.split = Some(layout != lg::PBP_OFF);
+                self.resend = false;
+                self.last_command = Some(Instant::now());
+                // Full screen again. The KVM position is handled once the
+                // input that follows is selected; until then, `update`
+                // retries it.
+                if layout == lg::PBP_OFF && target.is_some() {
+                    self.started = true;
+                    self.acted_on = None;
                 }
             }
         }
@@ -352,12 +378,14 @@ impl Controller {
         }
     }
 
-    /// Reads brightness, contrast, volume, mute, split screen, and the
-    /// shown input.
+    /// Reads brightness, contrast, volume, mute, and split screen with its
+    /// main picture.
     pub fn levels(&mut self) -> Levels {
-        self.sync_main_input();
+        let layout = self.read_layout();
+        if layout.is_some() {
+            self.sync_split_input();
+        }
         let mut read = |vcp| self.monitor.get_vcp(vcp).ok();
-        let layout = read(lg::LG_PBP_VCP);
         Levels {
             brightness: read(lg::VCP_BRIGHTNESS),
             contrast: read(lg::VCP_CONTRAST),
@@ -438,10 +466,16 @@ mod tests {
                 return Err("bus error".into());
             }
             self.ops.borrow_mut().push(Op::Input(input));
-            // A monitor that reports its input (VCP 0xF5) now reports this one.
+            // Like the 45GX950A-B, a monitor that reports its input (VCP 0xF5)
+            // keeps reporting the old one after a full-screen switch.
             let mut values = self.values.borrow_mut();
+            let split = values
+                .get(&lg::LG_PBP_VCP)
+                .is_some_and(|&layout| layout != lg::PBP_OFF);
             if let Some(active) = values.get_mut(&lg::LG_ACTIVE_INPUT_VCP) {
-                *active = if input == 0xD0 { 1 } else { 2 };
+                if split {
+                    *active = if input == 0xD0 { 1 } else { 2 };
+                }
             }
             Ok(())
         }
@@ -577,11 +611,16 @@ mod tests {
         assert_eq!(r.controller.update(false), Outcome::PictureByPicture);
         r.ops.borrow_mut().clear();
         r.controller.set_pbp(false).unwrap();
-        assert_eq!(*r.ops.borrow(), vec![Op::Vcp(lg::LG_PBP_VCP, lg::PBP_OFF)]);
+        // USB-C is on the left and should fill the screen, but it is selected
+        // anyway in case the monitor's menu changed the sides.
+        assert_eq!(
+            *r.ops.borrow(),
+            vec![Op::Vcp(lg::LG_PBP_VCP, lg::PBP_OFF), Op::Input(0xD1)]
+        );
         assert_eq!(r.controller.update(false), Outcome::Unchanged);
 
         r.controller.update(true);
-        assert_eq!(r.inputs(), vec![0xD0]);
+        assert_eq!(r.inputs(), vec![0xD1, 0xD0]);
     }
 
     #[test]
@@ -598,17 +637,119 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_shown_input_to_fix_it_at_startup_and_skip_repeats() {
+    fn returns_to_this_pc_although_the_monitor_still_reports_displayport() {
         let mut r = rig();
-        // The monitor shows USB-C although the KVM is here: fix it at startup.
+        r.values
+            .borrow_mut()
+            .extend([(lg::LG_ACTIVE_INPUT_VCP, 1), (lg::LG_PBP_VCP, lg::PBP_OFF)]);
+        assert_eq!(r.controller.update(true), Outcome::Started);
+        for _ in 0..2 {
+            assert_eq!(r.controller.update(false), Outcome::Switched(0xD1));
+            assert_eq!(r.values.borrow()[&lg::LG_ACTIVE_INPUT_VCP], 1);
+            assert_eq!(r.controller.update(true), Outcome::Switched(0xD0));
+        }
+        assert_eq!(r.inputs(), vec![0xD1, 0xD0, 0xD1, 0xD0]);
+    }
+
+    #[test]
+    fn a_stale_report_does_not_replace_the_known_input_in_full_screen() {
+        let mut r = rig();
+        r.values
+            .borrow_mut()
+            .extend([(lg::LG_ACTIVE_INPUT_VCP, 1), (lg::LG_PBP_VCP, lg::PBP_OFF)]);
+        r.controller.update(true);
+        r.controller.update(false);
+        r.controller.levels();
+        assert_eq!(r.controller.main_input(), Some(0xD1));
+        // DisplayPort goes on the right, so it has to be selected first.
+        assert_eq!(
+            r.controller.pbp_steps(true),
+            vec![
+                Step::Input(0xD0),
+                Step::Layout(lg::PBP_SIDE_BY_SIDE),
+                Step::Input(0xD1)
+            ]
+        );
+        assert_eq!(r.controller.main_input(), Some(0xD1));
+        // In split screen the report is used, as the monitor's menu can
+        // change the main picture.
+        r.values
+            .borrow_mut()
+            .insert(lg::LG_PBP_VCP, lg::PBP_SIDE_BY_SIDE);
+        r.controller.levels();
+        assert_eq!(r.controller.main_input(), Some(0xD0));
+    }
+
+    #[test]
+    fn a_manual_request_always_selects_the_input() {
+        let mut r = rig();
+        r.values.borrow_mut().insert(lg::LG_ACTIVE_INPUT_VCP, 1);
+        r.controller.update(true);
+        r.controller.show(0xD0).unwrap();
+        r.controller.show(0xD1).unwrap();
+        r.controller.show(0xD1).unwrap();
+        r.controller.show(0xD0).unwrap();
+        assert_eq!(r.inputs(), vec![0xD0, 0xD1, 0xD1, 0xD0]);
+    }
+
+    #[test]
+    fn switches_at_startup_if_the_monitor_reports_another_input() {
+        let mut r = rig();
         r.values.borrow_mut().insert(lg::LG_ACTIVE_INPUT_VCP, 2);
         assert_eq!(r.controller.update(true), Outcome::Switched(0xD0));
+    }
+
+    #[test]
+    fn repeats_a_switch_sent_while_the_monitor_was_still_changing() {
+        let mut r = rig();
+        r.controller.settle = Duration::from_secs(3600);
+        r.controller.update(true);
         assert_eq!(r.controller.update(false), Outcome::Switched(0xD1));
-        // Someone picks DisplayPort on the monitor before the KVM comes back.
-        r.values.borrow_mut().insert(lg::LG_ACTIVE_INPUT_VCP, 1);
-        assert_eq!(r.controller.update(true), Outcome::AlreadyShown(0xD0));
-        assert_eq!(r.inputs(), vec![0xD0, 0xD1]);
-        assert!(r.controller.show_steps(0xD0).is_empty());
+        assert!(!r.controller.resend_pending());
+        assert_eq!(r.controller.update(true), Outcome::Switched(0xD0));
+        assert!(r.controller.resend_pending());
+        assert_eq!(r.controller.update(true), Outcome::Switched(0xD0));
+        assert!(!r.controller.resend_pending());
+        assert_eq!(r.controller.update(true), Outcome::Unchanged);
+        assert_eq!(r.inputs(), vec![0xD1, 0xD0, 0xD0]);
+
+        // Each of several quick moves gets its own repeat, and pausing or
+        // split screen only puts it off.
+        r.controller.update(false);
+        r.controller.update(true);
+        r.controller.update(false);
+        assert!(r.controller.resend_pending());
+        r.controller.auto = false;
+        assert_eq!(r.controller.update(false), Outcome::Paused);
+        r.controller.auto = true;
+        r.values
+            .borrow_mut()
+            .insert(lg::LG_PBP_VCP, lg::PBP_SIDE_BY_SIDE);
+        assert_eq!(r.controller.update(false), Outcome::PictureByPicture);
+        r.values.borrow_mut().insert(lg::LG_PBP_VCP, lg::PBP_OFF);
+        assert_eq!(r.controller.update(false), Outcome::Switched(0xD1));
+        assert!(!r.controller.resend_pending());
+
+        // A manual choice made in the meantime is not overridden.
+        r.controller.update(true);
+        r.controller.update(false);
+        assert!(r.controller.resend_pending());
+        r.controller.run_step(Step::Input(0xD0)).unwrap();
+        assert_eq!(r.controller.update(false), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_manual_choice_that_ends_split_screen_stands_until_the_kvm_moves() {
+        let mut r = rig();
+        // The app starts with split screen on and USB-C as the main picture.
+        r.values.borrow_mut().extend([
+            (lg::LG_ACTIVE_INPUT_VCP, 2),
+            (lg::LG_PBP_VCP, lg::PBP_SIDE_BY_SIDE),
+        ]);
+        assert_eq!(r.controller.update(true), Outcome::PictureByPicture);
+        r.controller.show(0xD1).unwrap();
+        assert_eq!(r.controller.update(true), Outcome::Unchanged);
+        assert_eq!(r.inputs(), vec![0xD1]);
     }
 
     #[test]
@@ -648,20 +789,6 @@ mod tests {
         assert!(r.controller.run_step(steps[1]).is_err());
         *r.fail.borrow_mut() = false;
         assert_eq!(r.controller.update(true), Outcome::Switched(0xD0));
-    }
-
-    #[test]
-    fn clears_the_error_when_the_input_turns_out_to_be_shown() {
-        let mut r = rig();
-        r.values.borrow_mut().insert(lg::LG_ACTIVE_INPUT_VCP, 1);
-        r.controller.update(true);
-        *r.fail.borrow_mut() = true;
-        assert!(matches!(r.controller.update(false), Outcome::Failed(_)));
-        *r.fail.borrow_mut() = false;
-        // The switch landed anyway, or someone picked USB-C on the monitor.
-        r.values.borrow_mut().insert(lg::LG_ACTIVE_INPUT_VCP, 2);
-        assert_eq!(r.controller.update(false), Outcome::AlreadyShown(0xD1));
-        assert_eq!(r.controller.last_error, None);
     }
 
     #[test]
@@ -714,9 +841,11 @@ mod tests {
         r.controller.update(true);
         r.controller.set_pbp(true).unwrap();
         r.ops.borrow_mut().clear();
-        // USB-C is already on the left, so turning PBP off shows it.
         r.controller.show(0xD1).unwrap();
-        assert_eq!(*r.ops.borrow(), vec![Op::Vcp(lg::LG_PBP_VCP, lg::PBP_OFF)]);
+        assert_eq!(
+            *r.ops.borrow(),
+            vec![Op::Vcp(lg::LG_PBP_VCP, lg::PBP_OFF), Op::Input(0xD1)]
+        );
 
         r.controller.set_pbp(true).unwrap();
         r.ops.borrow_mut().clear();

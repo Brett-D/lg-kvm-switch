@@ -162,7 +162,8 @@ remote_input = {remote}
 {pbp_left}
 {pbp_right}
 
-# Wait for USB changes to settle this long before switching.
+# Switch away once the watched devices have been gone this long. Switching to
+# this computer only waits up to 150 ms after one of them appears.
 debounce_ms = {debounce}
 
 # Only control monitors whose EDID vendor matches (GSM = LG). Use "" for any.

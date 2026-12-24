@@ -8,6 +8,7 @@ use crate::config::{self, Config};
 use crate::controller::{Controller, Levels, Outcome, Step, SETTLE};
 use crate::lg::{self, input_name};
 use crate::log;
+use crate::watch::KvmWatch;
 use crate::{monitor, usb};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,6 +17,7 @@ use std::mem::{size_of, transmute, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -47,8 +49,10 @@ const SCAN_TIMER: usize = 1;
 /// Runs the next step of a multi-step monitor change.
 const ACTION_TIMER: usize = 2;
 const REFRESH_TIMER: usize = 3;
-const RETRY_MS: u32 = 5_000;
-const RESUME_MS: u32 = 2_000;
+/// Delay before a KVM check, so bursts of USB events share one.
+const SCAN_MS: u32 = 10;
+/// How long to wait after failing to list USB devices.
+const USB_RETRY_MS: u32 = 5_000;
 const STARTUP_REFRESH_MS: u32 = 1_500;
 const OPEN_REFRESH_MS: u32 = 250;
 /// Delay before the first step, so the flyout repaints first.
@@ -104,6 +108,7 @@ struct App {
     config_path: PathBuf,
     custom_config: bool,
     controller: Option<Controller>,
+    watch: KvmWatch,
     problem: Option<String>,
     icons: [HICON; 4],
     flyout: Option<Flyout>,
@@ -151,6 +156,7 @@ impl App {
                     input_name(s.local_input),
                     input_name(s.remote_input)
                 );
+                self.watch = KvmWatch::new(s.debounce);
                 self.controller = Some(controller);
                 self.problem = None;
             }
@@ -163,43 +169,30 @@ impl App {
         self.refresh();
     }
 
-    fn debounce_ms(&self) -> u32 {
-        self.controller
-            .as_ref()
-            .map_or(750, |c| c.settings().debounce.as_millis() as u32)
-    }
-
-    /// Checks the KVM position. Returns a delay if a retry is needed.
+    /// Checks the KVM position and switches if a move has settled. Returns
+    /// the delay before the next check, if one is needed.
     fn scan(&mut self) -> Option<u32> {
         if self.job.is_some() {
             return Some(BUSY_RETRY_MS);
         }
         let controller = self.controller.as_mut()?;
-        let retry = match usb::present_ids() {
-            Ok(present) => {
-                let here = controller.is_here(&present);
-                match controller.update(here) {
-                    Outcome::Failed(_) => true,
-                    // Check again in case split screen is turned off from
-                    // the monitor's menu.
-                    Outcome::PictureByPicture => {
-                        self.levels.pbp = Some(true);
-                        true
-                    }
-                    Outcome::Switched(_) | Outcome::AlreadyShown(_) => {
-                        self.levels.pbp = Some(false);
-                        false
-                    }
-                    _ => false,
-                }
-            }
+        let here = match usb::present_ids() {
+            Ok(present) => controller.is_here(&present),
             Err(e) => {
                 log!("Could not list USB devices: {e}");
-                true
+                return Some(USB_RETRY_MS);
             }
         };
-        self.refresh();
-        retry.then_some(RETRY_MS)
+        let (outcome, wait) = self.watch.step(controller, here, Instant::now());
+        if let Some(outcome) = outcome {
+            match outcome {
+                Outcome::PictureByPicture => self.levels.pbp = Some(true),
+                Outcome::Switched(_) => self.levels.pbp = Some(false),
+                _ => {}
+            }
+            self.refresh();
+        }
+        wait.map(|wait| wait.as_millis() as u32)
     }
 
     fn status(&self) -> (State, String) {
@@ -415,7 +408,7 @@ impl App {
             Action::Tile(3) => self.swap_sides(),
             Action::Tile(4) => {
                 self.toggle_auto();
-                schedule_scan(self.hwnd, 10);
+                schedule_scan(self.hwnd, SCAN_MS);
             }
             Action::Tile(_) => {}
             Action::SetLevel(i, value) => self.set_level(i, value),
@@ -533,7 +526,8 @@ impl App {
         if result.is_err() {
             // The controller retries the KVM position if the job left it
             // unhandled, e.g. split screen went off but the input didn't change.
-            schedule_scan(self.hwnd, RETRY_MS);
+            self.watch.retry_later(Instant::now());
+            schedule_scan(self.hwnd, SCAN_MS);
         }
         self.refresh();
         None
@@ -610,6 +604,7 @@ impl App {
     fn toggle_auto(&mut self) {
         if let Some(c) = self.controller.as_mut() {
             c.auto = !c.auto;
+            self.watch.recheck(Instant::now());
             log!(
                 "Automatic switching {}",
                 if c.auto { "resumed" } else { "paused" }
@@ -710,6 +705,7 @@ pub fn run(config_path: Option<PathBuf>, tray: bool) -> Result<(), String> {
         config_path,
         custom_config,
         controller: None,
+        watch: KvmWatch::new(Duration::ZERO),
         problem: None,
         icons: [
             icon::monitor_icon(0x2E8BFF),
@@ -725,7 +721,7 @@ pub fn run(config_path: Option<PathBuf>, tray: bool) -> Result<(), String> {
     app.add_tray_icon();
     app.load_config();
     APP.with(|cell| *cell.borrow_mut() = Some(app));
-    schedule_scan(hwnd, 10);
+    schedule_scan(hwnd, SCAN_MS);
     if tray {
         set_timer(hwnd, REFRESH_TIMER, STARTUP_REFRESH_MS);
     }
@@ -826,13 +822,14 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match msg {
         WM_DEVICECHANGE => {
-            let delay = with_app(|app| app.debounce_ms()).unwrap_or(750);
-            schedule_scan(hwnd, delay);
+            with_app(|app| app.watch.usb_event(Instant::now()));
+            schedule_scan(hwnd, SCAN_MS);
             1
         }
         WM_POWERBROADCAST => {
             if wparam == PBT_APMRESUMEAUTOMATIC as usize {
-                schedule_scan(hwnd, RESUME_MS);
+                with_app(|app| app.watch.resumed(Instant::now()));
+                schedule_scan(hwnd, SCAN_MS);
             }
             1
         }
@@ -985,7 +982,7 @@ fn run_command(hwnd: HWND, command: usize) {
         }
         CMD_AUTO => {
             with_app(|app| app.toggle_auto());
-            schedule_scan(hwnd, 10);
+            schedule_scan(hwnd, SCAN_MS);
         }
         CMD_STARTUP => {
             with_app(|app| app.toggle_startup());
@@ -1000,7 +997,7 @@ fn run_command(hwnd: HWND, command: usize) {
         }
         CMD_RELOAD => {
             with_app(|app| app.load_config());
-            schedule_scan(hwnd, 10);
+            schedule_scan(hwnd, SCAN_MS);
             set_timer(hwnd, REFRESH_TIMER, OPEN_REFRESH_MS);
         }
         CMD_LOG => open_in_notepad(&log_path()),

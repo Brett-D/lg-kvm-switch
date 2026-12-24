@@ -363,17 +363,21 @@ fn status(path: &Path) -> Result<(), String> {
             );
             if !selected.is_empty() {
                 let mut monitor = monitor::open(&settings);
-                let shown = monitor
+                let reported = monitor
                     .get_vcp(lg::LG_ACTIVE_INPUT_VCP)
                     .ok()
                     .and_then(lg::active_input)
                     .map_or_else(|| "unknown".to_string(), input_name);
-                let split = match monitor.get_vcp(lg::LG_PBP_VCP) {
-                    Ok(lg::PBP_OFF) => " (full screen)".to_string(),
-                    Ok(layout) => format!(" ({}, main picture)", lg::layout_name(layout)),
-                    Err(_) => String::new(),
-                };
-                println!("Showing:   {shown}{split}");
+                match monitor.get_vcp(lg::LG_PBP_VCP) {
+                    Ok(layout) if layout != lg::PBP_OFF => println!(
+                        "Showing:   {}, main picture reported as {reported}",
+                        lg::layout_name(layout)
+                    ),
+                    Ok(_) => println!(
+                        "Showing:   full screen, input reported as {reported} (may be wrong)"
+                    ),
+                    Err(_) => println!("Showing:   input reported as {reported} (may be wrong)"),
+                }
             }
         }
         Err(e) => println!("Monitor:   {e}"),
