@@ -32,11 +32,14 @@ pub const PBP_SIDE_BY_SIDE: u16 = 0x05;
 pub const PBP_PIP: u16 = 0x00;
 
 /// LG's active-input index: the input shown, or the main picture in a split.
-/// Unlike VCP 0x60, which always reports DisplayPort, it is accurate.
+///
+/// Don't rely on it in full screen: on the 45GX950A-B, read over DisplayPort,
+/// it kept reporting DisplayPort for as long as USB-C was shown. (VCP 0x60
+/// always reports DisplayPort.) Its accuracy in split screen is unconfirmed.
 pub const LG_ACTIVE_INPUT_VCP: u8 = 0xF5;
 
-/// Maps an active-input index to an LG input code. Only DisplayPort and USB-C
-/// are verified (on the 45GX950A-B); other indexes are unknown.
+/// Maps an active-input index to an LG input code. Only the DisplayPort and
+/// USB-C indexes are known (from the 45GX950A-B).
 pub fn active_input(index: u16) -> Option<u16> {
     match index {
         1 => Some(0xD0),

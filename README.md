@@ -49,7 +49,7 @@ Other controls use the standard host address `0x51`:
 | Control | VCP code | Values |
 | --- | --- | --- |
 | Picture-by-Picture (LG) | `0xD7` | `0x01` off, `0x05` side by side 50/50, `0x00` picture-in-picture (read only) |
-| Shown input (LG) | `0xF5` | `1` DisplayPort, `2` USB-C (the left picture in a split) |
+| Reported input (LG) | `0xF5` | `1` DisplayPort, `2` USB-C (the left picture in a split); can be wrong, see below |
 | Brightness, contrast, volume | `0x10`, `0x12`, `0x62` | 0–100 |
 | Mute | `0x8D` | `0x01` muted, `0x02` unmuted |
 
@@ -57,9 +57,12 @@ With Picture-by-Picture on, selecting an input moves it to the left half and
 the previous input to the right. The monitor ignores commands for a few
 seconds after a layout change, so multi-step changes are spaced 3 s apart.
 
-The standard input code (VCP `0x60`) always reports DisplayPort, so the shown
-input is read from LG's `0xF5` instead. Only the DisplayPort and USB-C values
-are verified.
+There is no reliable way to read which input is shown full screen. The
+standard input code (VCP `0x60`) always reports DisplayPort. LG's `0xF5` can do
+the same: on a 45GX950A-B, read over DisplayPort, it kept reporting DisplayPort
+while USB-C was on screen. lg-kvm-switch therefore never uses `0xF5` to skip a
+switch. It uses `0xF5` only as a hint at startup and for the main picture in
+split screen, where its accuracy is unconfirmed.
 
 Picture-in-picture can only be turned on from the monitor's own menu: the
 monitor rejects `0xD7 = 0x00` over DDC/CI. (OnScreen Control's PIP option
@@ -169,12 +172,16 @@ The monitor's bus is found by reading EDIDs. To pin it, set
 
 ## Behavior
 
-- USB changes are debounced (`debounce_ms`, default 750 ms), so the burst of
-  events from a KVM switch causes one input change.
-- At startup the monitor is only switched if it reports showing the wrong
-  input; monitors that can't report it are left alone. Re-selecting the input
-  already shown makes the screen flicker, so the shown input is checked before
-  every switch.
+- When a watched device appears, the monitor switches to this computer after
+  150 ms (or `debounce_ms`, if shorter). When all of them are gone, it switches
+  away after `debounce_ms` (default 750 ms), since devices can also vanish
+  briefly without a KVM move. Other USB changes don't extend the wait. The log
+  shows how long each switch took.
+- Every KVM move sends the input command, as does choosing **This PC** or
+  **Other PC**, even if the monitor reports already showing that input.
+- A switch sent within 3 s of another monitor command is sent again 3 s later,
+  in case the monitor was still busy and ignored it.
+- At startup the monitor is only switched if it reports showing another input.
 - While split screen (side by side, or PIP turned on from the monitor's menu)
   is on, KVM moves don't switch inputs. Turning it off shows the computer that
   has the KVM.
@@ -194,7 +201,7 @@ lg-kvm-switch mute [on|off]       Show or set mute
 lg-kvm-switch devices             List USB devices (* = watched)
 lg-kvm-switch learn               Detect the KVM's devices
 lg-kvm-switch monitors            List reachable monitors (* = controlled)
-lg-kvm-switch status              Show config, KVM position, and the input shown
+lg-kvm-switch status              Show config, KVM position, and the input reported
 lg-kvm-switch autostart on|off    Start the tray app at Windows logon
 ```
 

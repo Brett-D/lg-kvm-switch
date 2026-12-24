@@ -337,7 +337,9 @@ impl NvMonitor {
     ) -> Result<T, String> {
         let mut last_error = String::new();
         for attempt in 0..3 {
-            if attempt > 0 {
+            // The first retry is quick, for a reply the monitor garbled or
+            // wasn't ready to give.
+            if attempt > 1 {
                 // The driver may have reset (sleep, driver update); reload it.
                 self.api = None;
                 sleep(Duration::from_millis(300));

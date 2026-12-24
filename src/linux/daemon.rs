@@ -2,15 +2,14 @@
 
 use super::i2c::I2cMonitor;
 use crate::config;
-use crate::controller::{Controller, Outcome};
+use crate::controller::Controller;
 use crate::lg::input_name;
 use crate::log;
 use crate::usb;
+use crate::watch::KvmWatch;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-const RETRY: Duration = Duration::from_secs(5);
+use std::time::Instant;
 
 pub fn run(config_path: &Path) -> Result<(), String> {
     let settings = config::load(config_path)?.settings()?;
@@ -24,38 +23,18 @@ pub fn run(config_path: &Path) -> Result<(), String> {
         input_name(settings.local_input),
         input_name(settings.remote_input)
     );
-    let (poll, debounce) = (settings.poll, settings.debounce);
     let mut controller = Controller::new(settings.clone(), Box::new(I2cMonitor::new(&settings)));
-
-    // Act once per KVM position, after it has been stable for the debounce
-    // period; repeat only to retry a failed switch, or one waiting for split
-    // screen to end.
-    let mut seen: Option<bool> = None;
-    let mut changed_at = Instant::now();
-    let mut handled: Option<bool> = None;
-    let mut retry_at: Option<Instant> = None;
+    let mut watch = KvmWatch::new(settings.debounce);
     loop {
+        let mut wait = settings.poll;
         match usb::present_ids() {
             Ok(present) => {
                 let here = controller.is_here(&present);
-                if seen != Some(here) {
-                    seen = Some(here);
-                    changed_at = Instant::now();
-                }
-                let settled = changed_at.elapsed() >= debounce;
-                let due = handled != Some(here) || retry_at.is_some_and(|at| Instant::now() >= at);
-                if settled && due {
-                    handled = Some(here);
-                    retry_at = match controller.update(here) {
-                        Outcome::Failed(_) | Outcome::PictureByPicture => {
-                            Some(Instant::now() + RETRY)
-                        }
-                        _ => None,
-                    };
-                }
+                let (_, next) = watch.step(&mut controller, here, Instant::now());
+                wait = next.map_or(wait, |next| next.min(wait));
             }
             Err(e) => log!("Could not list USB devices: {e}"),
         }
-        sleep(poll);
+        sleep(wait);
     }
 }
